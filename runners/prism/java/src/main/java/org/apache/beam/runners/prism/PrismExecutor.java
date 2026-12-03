@@ -49,6 +49,7 @@ abstract class PrismExecutor {
   private static final Logger LOG = LoggerFactory.getLogger(PrismExecutor.class);
   static final String IDLE_SHUTDOWN_TIMEOUT = "-idle_shutdown_timeout=%s";
   static final String JOB_PORT_FLAG_TEMPLATE = "-job_port=%s";
+  static final String JOB_PORT_FILE_FLAG_TEMPLATE = "-job_port_file=%s";
   static final String SERVE_HTTP_FLAG_TEMPLATE = "-serve_http=%s";
   static final String LOG_LEVEL_FLAG_TEMPLATE = "-log_level=%s";
 

@@ -114,8 +114,11 @@ func (s *Server) Serve() {
 	s.server.Serve(s.lis)
 }
 
-// Stop the GRPC server.
+// Stop the GRPC server and any pending idle-shutdown timer.
 func (s *Server) Stop() {
+	if t := s.idleTimer.Swap(nil); t != nil {
+		t.Stop()
+	}
 	s.server.GracefulStop()
 }
 
@@ -139,6 +142,9 @@ func (s *Server) IdleShutdown(timeout time.Duration, cancelFn context.CancelCaus
 
 // idleShutdownCallback is called by the AfterFunc timer for idle shutdown.
 func (s *Server) idleShutdownCallback() {
+	if s.idleTimer.Load() == nil {
+		return
+	}
 	index := atomic.LoadUint32(&s.index)
 	terminated := atomic.LoadUint32(&s.terminatedJobCount)
 	if index == terminated {

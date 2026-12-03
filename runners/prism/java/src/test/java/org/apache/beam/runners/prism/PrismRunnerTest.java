@@ -29,7 +29,7 @@ import java.nio.file.Path;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
-import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.TimeUnit;
 import org.apache.beam.model.jobmanagement.v1.JobApi.GetJobsRequest;
 import org.apache.beam.model.jobmanagement.v1.JobServiceGrpc;
 import org.apache.beam.model.pipeline.v1.Endpoints.ApiServiceDescriptor;
@@ -47,8 +47,6 @@ import org.apache.beam.sdk.util.construction.Environments;
 import org.apache.beam.sdk.values.KV;
 import org.apache.beam.sdk.values.PCollection;
 import org.apache.beam.vendor.grpc.v1p69p0.io.grpc.ManagedChannel;
-import org.apache.beam.vendor.grpc.v1p69p0.io.grpc.Server;
-import org.apache.beam.vendor.grpc.v1p69p0.io.grpc.ServerBuilder;
 import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Strings;
 import org.joda.time.Duration;
 import org.joda.time.Instant;
@@ -69,45 +67,58 @@ public class PrismRunnerTest {
   private static final String PRISM_BUILD_TARGET_PROPERTY_NAME = "prism.buildTarget";
 
   @Test
-  public void startPrismRetriesAfterPortConflict() throws Exception {
-    Server otherService = ServerBuilder.forPort(0).build().start();
-    TestPrismPipelineOptions options = options();
-    options.setJobServerTimeout(5);
-    AtomicBoolean firstAttempt = new AtomicBoolean(true);
-    PrismRunner runner =
-        new PrismRunner(options) {
-          @Override
-          int findAvailablePort() throws IOException {
-            return firstAttempt.getAndSet(false)
-                ? otherService.getPort()
-                : super.findAvailablePort();
-          }
-        };
+  public void startPrismUsesEphemeralPortFileIndependently() throws Exception {
+    TestPrismPipelineOptions firstOptions = options();
+    firstOptions.setJobServerTimeout(5);
+    PrismRunner firstRunner = new PrismRunner(firstOptions);
+    TestPrismPipelineOptions secondOptions = options();
+    secondOptions.setJobServerTimeout(5);
+    PrismRunner secondRunner = new PrismRunner(secondOptions);
+    PrismExecutor first = firstRunner.startPrism();
+    PrismExecutor second = null;
     try {
-      PrismExecutor executor = runner.startPrism();
-      try {
-        assertThat(options.getJobEndpoint()).isNotEqualTo("localhost:" + otherService.getPort());
-        ManagedChannel channel =
-            ManagedChannelFactory.createDefault()
-                .forDescriptor(
-                    ApiServiceDescriptor.newBuilder().setUrl(options.getJobEndpoint()).build());
-        try {
-          JobServiceGrpc.newBlockingStub(channel)
-              .withDeadlineAfter(5, java.util.concurrent.TimeUnit.SECONDS)
-              .getJobs(GetJobsRequest.getDefaultInstance());
-        } finally {
-          channel.shutdownNow();
-        }
-      } finally {
-        executor.stop();
-      }
+      second = secondRunner.startPrism();
+      assertThat(secondOptions.getJobEndpoint()).isNotEqualTo(firstOptions.getJobEndpoint());
+      first.stop();
+      assertThat(second.isAlive()).isTrue();
+      assertJobServiceResponds(secondOptions.getJobEndpoint());
     } finally {
-      otherService.shutdownNow();
+      first.stop();
+      if (second != null) {
+        second.stop();
+      }
+    }
+  }
+
+  private static void assertJobServiceResponds(String endpoint) {
+    ManagedChannel channel =
+        ManagedChannelFactory.createDefault()
+            .forDescriptor(ApiServiceDescriptor.newBuilder().setUrl(endpoint).build());
+    try {
+      JobServiceGrpc.newBlockingStub(channel)
+          .withDeadlineAfter(5, TimeUnit.SECONDS)
+          .getJobs(GetJobsRequest.getDefaultInstance());
+    } finally {
+      channel.shutdownNow();
     }
   }
 
   @Test
-  public void startPrismRejectsLiveProcessWithoutJobService() throws Exception {
+  public void startPrismFailsWhenProcessExitsBeforeWritingPortFile() throws Exception {
+    assumeTrue("requires a POSIX shell", Files.isExecutable(Path.of("/bin/sh")));
+    Path failingPrism = temporaryFolder.newFile("failing-prism").toPath();
+    Files.write(failingPrism, Arrays.asList("#!/bin/sh", "exit 2"), StandardCharsets.UTF_8);
+    assertThat(failingPrism.toFile().setExecutable(true)).isTrue();
+    TestPrismPipelineOptions options = options();
+    options.setPrismLocation(failingPrism.toString());
+    options.setJobServerTimeout(5);
+    PrismRunner runner = new PrismRunner(options);
+    IOException error = assertThrows(IOException.class, () -> runner.startPrism().stop());
+    assertThat(error.getMessage()).contains("port file");
+  }
+
+  @Test
+  public void startPrismRejectsLiveProcessWithoutPortFile() throws Exception {
     assumeTrue("requires a POSIX shell", Files.isExecutable(Path.of("/bin/sh")));
     Path command = temporaryFolder.newFile("not-prism").toPath();
     Path pids = Path.of(command + ".pids");
@@ -119,28 +130,16 @@ public class PrismRunnerTest {
     TestPrismPipelineOptions options = options();
     options.setPrismLocation(command.toString());
     options.setJobServerTimeout(1);
-    Server otherService = ServerBuilder.forPort(0).build().start();
-    AtomicBoolean firstAttempt = new AtomicBoolean(true);
-    PrismRunner runner =
-        new PrismRunner(options) {
-          @Override
-          int findAvailablePort() throws IOException {
-            return firstAttempt.getAndSet(false)
-                ? otherService.getPort()
-                : super.findAvailablePort();
-          }
-        };
+    PrismRunner runner = new PrismRunner(options);
     try {
-      assertThrows(IOException.class, () -> runner.startPrism().stop());
-      if (Files.exists(pids)) {
-        for (String pid : Files.readAllLines(pids)) {
-          assertThat(
-                  ProcessHandle.of(Long.parseLong(pid)).map(ProcessHandle::isAlive).orElse(false))
-              .isFalse();
-        }
+      IOException error = assertThrows(IOException.class, () -> runner.startPrism().stop());
+      assertThat(error.getMessage()).contains("port file");
+      assertThat(Files.exists(pids)).isTrue();
+      for (String pid : Files.readAllLines(pids)) {
+        assertThat(ProcessHandle.of(Long.parseLong(pid)).map(ProcessHandle::isAlive).orElse(false))
+            .isFalse();
       }
     } finally {
-      otherService.shutdownNow();
       if (Files.exists(pids)) {
         for (String pid : Files.readAllLines(pids)) {
           ProcessHandle.of(Long.parseLong(pid)).ifPresent(ProcessHandle::destroyForcibly);

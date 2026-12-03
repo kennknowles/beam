@@ -59,7 +59,7 @@ func Execute(ctx context.Context, p *beam.Pipeline) (beam.PipelineResult, error)
 
 // Options for in process server creation.
 type Options struct {
-	// Port the Job Management Server should start on.
+	// Port the Job Management Server should start on. If 0, the OS chooses an available port.
 	Port int
 
 	// The time prism will wait for new jobs before shuting itself down.
@@ -69,9 +69,32 @@ type Options struct {
 	CancelFn context.CancelCauseFunc
 }
 
-// CreateJobServer returns a Beam JobServicesClient connected to an in memory JobServer.
-// This call is non-blocking.
-func CreateJobServer(ctx context.Context, opts Options) (jobpb.JobServiceClient, error) {
+// JobServer is a running local Prism job management server.
+type JobServer struct {
+	server *jobservices.Server
+	conn   *grpc.ClientConn
+	client jobpb.JobServiceClient
+}
+
+// Client returns a JobServiceClient connected to the server.
+func (j *JobServer) Client() jobpb.JobServiceClient {
+	return j.client
+}
+
+// Endpoint returns the bound server address (for example, "localhost:12345").
+func (j *JobServer) Endpoint() string {
+	return j.server.Endpoint()
+}
+
+// Stop closes the client connection and stops the job management server.
+func (j *JobServer) Stop() {
+	j.conn.Close()
+	j.server.Stop()
+}
+
+// StartJobServer starts an in-memory JobServer and waits until it accepts connections.
+// Callers should invoke Stop when the server is no longer needed.
+func StartJobServer(ctx context.Context, opts Options) (*JobServer, error) {
 	s := jobservices.NewServer(opts.Port, internal.RunPipeline)
 
 	if opts.IdleShutdownTimeout > 0 {
@@ -80,9 +103,24 @@ func CreateJobServer(ctx context.Context, opts Options) (jobpb.JobServiceClient,
 	go s.Serve()
 	clientConn, err := grpc.DialContext(ctx, s.Endpoint(), grpc.WithTransportCredentials(insecure.NewCredentials()), grpc.WithBlock())
 	if err != nil {
+		s.Stop()
 		return nil, err
 	}
-	return jobpb.NewJobServiceClient(clientConn), nil
+	return &JobServer{
+		server: s,
+		conn:   clientConn,
+		client: jobpb.NewJobServiceClient(clientConn),
+	}, nil
+}
+
+// CreateJobServer returns a Beam JobServicesClient connected to an in memory JobServer.
+// This call is non-blocking.
+func CreateJobServer(ctx context.Context, opts Options) (jobpb.JobServiceClient, error) {
+	js, err := StartJobServer(ctx, opts)
+	if err != nil {
+		return nil, err
+	}
+	return js.Client(), nil
 }
 
 // CreateWebServer initialises the web UI for prism against the given JobsServiceClient.

@@ -22,6 +22,9 @@ import (
 	"flag"
 	"fmt"
 	"log"
+	"net"
+	"os"
+	"path/filepath"
 
 	beamlog "github.com/apache/beam/sdks/v2/go/pkg/beam/log"
 	jobpb "github.com/apache/beam/sdks/v2/go/pkg/beam/model/jobmanagement_v1"
@@ -32,6 +35,7 @@ import (
 
 var (
 	jobPort             = flag.Int("job_port", 8073, "specify the job management service port")
+	jobPortFile         = flag.String("job_port_file", "", "if set, atomically write the bound job management service port to this file once listening (cannot be used with -jm_override)")
 	webPort             = flag.Int("web_port", 8074, "specify the web ui port")
 	jobManagerEndpoint  = flag.String("jm_override", "", "set to only stand up a web ui that refers to a seperate JobManagement endpoint")
 	serveHTTP           = flag.Bool("serve_http", true, "enable or disable the web ui")
@@ -57,7 +61,8 @@ func main() {
 			IdleShutdownTimeout: *idleShutdownTimeout,
 			CancelFn:            cancel,
 		},
-		*jobManagerEndpoint)
+		*jobManagerEndpoint,
+		*jobPortFile)
 	if err != nil {
 		log.Fatalf("error creating job server: %v", err)
 	}
@@ -70,17 +75,52 @@ func main() {
 	<-ctx.Done()
 }
 
-func makeJobClient(ctx context.Context, opts prism.Options, endpoint string) (jobpb.JobServiceClient, error) {
+func makeJobClient(ctx context.Context, opts prism.Options, endpoint, portFile string) (jobpb.JobServiceClient, error) {
 	if endpoint != "" {
+		if portFile != "" {
+			return nil, fmt.Errorf("-job_port_file cannot be used with -jm_override")
+		}
 		clientConn, err := grpc.DialContext(ctx, endpoint, grpc.WithTransportCredentials(insecure.NewCredentials()), grpc.WithBlock())
 		if err != nil {
 			return nil, fmt.Errorf("error connecting to job server at %v: %v", endpoint, err)
 		}
 		return jobpb.NewJobServiceClient(clientConn), nil
 	}
-	cli, err := prism.CreateJobServer(ctx, opts)
+	js, err := prism.StartJobServer(ctx, opts)
 	if err != nil {
 		return nil, fmt.Errorf("error creating local job server: %v", err)
 	}
-	return cli, nil
+	if portFile != "" {
+		if err := writePortFile(portFile, js.Endpoint()); err != nil {
+			js.Stop()
+			return nil, fmt.Errorf("error writing job port file: %v", err)
+		}
+	}
+	return js.Client(), nil
+}
+
+func writePortFile(path, endpoint string) error {
+	_, port, err := net.SplitHostPort(endpoint)
+	if err != nil {
+		return fmt.Errorf("failed to parse job server endpoint %q: %w", endpoint, err)
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".prism-port-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	if _, err := tmp.WriteString(port); err != nil {
+		tmp.Close()
+		os.Remove(tmpName)
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		os.Remove(tmpName)
+		return err
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		os.Remove(tmpName)
+		return err
+	}
+	return nil
 }

@@ -35,21 +35,19 @@ import java.nio.file.Path;
 import java.nio.file.PathMatcher;
 import java.nio.file.Paths;
 import java.nio.file.StandardCopyOption;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.List;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
-import java.util.stream.Collectors;
-import java.util.stream.StreamSupport;
 import org.apache.beam.sdk.io.fs.CreateOptions;
 import org.apache.beam.sdk.io.fs.MatchResult;
 import org.apache.beam.sdk.io.fs.MatchResult.Metadata;
 import org.apache.beam.sdk.io.fs.MatchResult.Status;
 import org.apache.beam.sdk.io.fs.MoveOptions;
 import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.annotations.VisibleForTesting;
-import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Predicates;
 import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableList;
 import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Lists;
 import org.apache.commons.lang3.SystemUtils;
@@ -261,7 +259,13 @@ class LocalFileSystem extends FileSystem<LocalResourceId> {
     final File absoluteFile = specAsFile.isAbsolute() ? specAsFile : new File(baseDir, spec);
 
     if (absoluteFile.exists()) {
-      return MatchResult.create(Status.OK, ImmutableList.of(toMetadata(absoluteFile)));
+      try {
+        return MatchResult.create(Status.OK, ImmutableList.of(toMetadata(absoluteFile)));
+      } catch (NoSuchFileException e) {
+        LOG.debug("Matched file {} vanished before reading attributes.", absoluteFile, e);
+      } catch (IOException e) {
+        return MatchResult.create(Status.ERROR, e);
+      }
     }
 
     File parent = getSpecNonGlobPrefixParentFile(absoluteFile.getAbsolutePath());
@@ -286,19 +290,22 @@ class LocalFileSystem extends FileSystem<LocalResourceId> {
 
     // TODO: Avoid iterating all files: https://github.com/apache/beam/issues/18193
     Iterable<File> files = fileTraverser().depthFirstPreOrder(parent);
-    Iterable<File> matchedFiles =
-        StreamSupport.stream(files.spliterator(), false)
-            .filter(
-                Predicates.and(
-                        org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.io.Files
-                            .isFile(),
-                        input -> matcher.matches(input.toPath()))
-                    ::apply)
-            .collect(Collectors.toList());
-
     List<Metadata> result = Lists.newLinkedList();
-    for (File match : matchedFiles) {
-      result.add(toMetadata(match));
+    for (File candidate : files) {
+      Path path = candidate.toPath();
+      if (!matcher.matches(path)) {
+        continue;
+      }
+      try {
+        BasicFileAttributes attrs = Files.readAttributes(path, BasicFileAttributes.class);
+        if (attrs.isRegularFile()) {
+          result.add(toMetadata(path, attrs));
+        }
+      } catch (NoSuchFileException e) {
+        LOG.debug("Matched file {} vanished before reading attributes.", path, e);
+      } catch (IOException e) {
+        return MatchResult.create(Status.ERROR, e);
+      }
     }
     if (result.isEmpty()) {
       // TODO: consider to return Status.OK for globs.
@@ -319,12 +326,18 @@ class LocalFileSystem extends FileSystem<LocalResourceId> {
         : file.getAbsoluteFile().getParentFile();
   }
 
-  private Metadata toMetadata(File file) {
+  @VisibleForTesting
+  static Metadata toMetadata(File file) throws IOException {
+    Path path = file.toPath();
+    return toMetadata(path, Files.readAttributes(path, BasicFileAttributes.class));
+  }
+
+  private static Metadata toMetadata(Path path, BasicFileAttributes attrs) {
     return Metadata.builder()
-        .setResourceId(LocalResourceId.fromPath(file.toPath(), file.isDirectory()))
+        .setResourceId(LocalResourceId.fromPath(path, attrs.isDirectory()))
         .setIsReadSeekEfficient(true)
-        .setSizeBytes(file.length())
-        .setLastModifiedMillis(file.lastModified())
+        .setSizeBytes(attrs.size())
+        .setLastModifiedMillis(attrs.lastModifiedTime().toMillis())
         .build();
   }
 

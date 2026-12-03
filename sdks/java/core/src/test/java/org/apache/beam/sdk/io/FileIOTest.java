@@ -35,7 +35,6 @@ import java.io.OutputStreamWriter;
 import java.io.Serializable;
 import java.io.Writer;
 import java.nio.charset.StandardCharsets;
-import java.nio.file.CopyOption;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
@@ -49,6 +48,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.zip.GZIPOutputStream;
+import org.apache.beam.sdk.coders.KvCoder;
 import org.apache.beam.sdk.coders.StringUtf8Coder;
 import org.apache.beam.sdk.coders.VarIntCoder;
 import org.apache.beam.sdk.io.fs.EmptyMatchTreatment;
@@ -235,13 +235,15 @@ public class FileIOTest implements Serializable {
     p.run();
   }
 
-  /** DoFn that copy test files from source to watch path. */
+  /** DoFn that stages and atomically moves test files from a read-only source to a watch path. */
   private static class CopyFilesFn
       extends DoFn<KV<String, MatchResult.Metadata>, MatchResult.Metadata> {
-    public CopyFilesFn(Path sourcePath, Path watchPath, long baseTimestampMillis) {
+    public CopyFilesFn(
+        Path sourcePath, Path watchPath, long baseTimestampMillis, int secondUpdateTriggerCount) {
       this.sourcePathStr = sourcePath.toString();
       this.watchPathStr = watchPath.toString();
       this.baseTimestampMillis = baseTimestampMillis;
+      this.secondUpdateTriggerCount = secondUpdateTriggerCount;
     }
 
     @StateId("count")
@@ -250,41 +252,65 @@ public class FileIOTest implements Serializable {
 
     @ProcessElement
     public void processElement(ProcessContext context, @StateId("count") ValueState<Integer> count)
-        throws IOException, InterruptedException {
+        throws IOException {
       int current = firstNonNull(count.read(), 0);
       // unpack value as output
       context.output(Objects.requireNonNull(context.element()).getValue());
 
-      CopyOption[] cpOptions = {StandardCopyOption.COPY_ATTRIBUTES};
-      CopyOption[] updOptions = {
-        StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.COPY_ATTRIBUTES
-      };
       final Path sourcePath = Paths.get(sourcePathStr);
       final Path watchPath = Paths.get(watchPathStr);
 
       if (0 == current) {
-        Thread.sleep(100);
-        // Ensure overwrite updates get a distinct mtime even when COPY_ATTRIBUTES is enabled.
-        Files.setLastModifiedTime(
-            sourcePath.resolve("first"), FileTime.fromMillis(baseTimestampMillis + 2000));
-        Files.copy(sourcePath.resolve("first"), watchPath.resolve("first"), updOptions);
-        Files.copy(sourcePath.resolve("second"), watchPath.resolve("second"), cpOptions);
-      } else if (1 == current) {
-        Thread.sleep(100);
-        FileTime updateTime = FileTime.fromMillis(baseTimestampMillis + 4000);
-        Files.setLastModifiedTime(sourcePath.resolve("first"), updateTime);
-        Files.setLastModifiedTime(sourcePath.resolve("second"), updateTime);
-        Files.copy(sourcePath.resolve("first"), watchPath.resolve("first"), updOptions);
-        Files.copy(sourcePath.resolve("second"), watchPath.resolve("second"), updOptions);
-        Files.copy(sourcePath.resolve("third"), watchPath.resolve("third"), cpOptions);
+        // Explicit mtimes keep updates distinct across coarse-granularity filesystems.
+        copyAtomically(
+            sourcePath.resolve("first"),
+            watchPath.resolve("first"),
+            sourcePath,
+            baseTimestampMillis + 2000);
+        copyAtomically(
+            sourcePath.resolve("second"),
+            watchPath.resolve("second"),
+            sourcePath,
+            baseTimestampMillis);
+      } else if (secondUpdateTriggerCount == current) {
+        long updateMillis = baseTimestampMillis + 4000;
+        copyAtomically(
+            sourcePath.resolve("first"), watchPath.resolve("first"), sourcePath, updateMillis);
+        copyAtomically(
+            sourcePath.resolve("second"), watchPath.resolve("second"), sourcePath, updateMillis);
+        copyAtomically(
+            sourcePath.resolve("third"),
+            watchPath.resolve("third"),
+            sourcePath,
+            baseTimestampMillis);
       }
       count.write(current + 1);
+    }
+
+    /**
+     * Stages a copy outside the watched directory (on the same filesystem) with the requested
+     * modification time and atomically renames it into place so concurrent directory polls never
+     * observe {@code ENOENT}, a partially written file ({@code sizeBytes=0}), or a transient
+     * wall-clock modification timestamp.
+     */
+    private static void copyAtomically(
+        Path source, Path target, Path stagingDir, long lastModifiedMillis) throws IOException {
+      Path tempFile = Files.createTempFile(stagingDir, "staged-", ".tmp");
+      try {
+        Files.copy(source, tempFile, StandardCopyOption.REPLACE_EXISTING);
+        Files.setLastModifiedTime(tempFile, FileTime.fromMillis(lastModifiedMillis));
+        Files.move(
+            tempFile, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+      } finally {
+        Files.deleteIfExists(tempFile);
+      }
     }
 
     // Member variables need to be serializable.
     private final String sourcePathStr;
     private final String watchPathStr;
     private final long baseTimestampMillis;
+    private final int secondUpdateTriggerCount;
   }
 
   private static class AfterNumberOfNewOutputs
@@ -334,28 +360,36 @@ public class FileIOTest implements Serializable {
     Files.write(sourcePath.resolve("first"), new byte[42]);
     Files.write(sourcePath.resolve("second"), new byte[37]);
     Files.write(sourcePath.resolve("third"), new byte[99]);
-    // Keep controlled mtimes in the past so updates are distinct without future timestamps.
-    long baseTimestampMillis = System.currentTimeMillis() - Duration.standardMinutes(1).getMillis();
+    // Keep controlled mtimes in the past (aligned to whole seconds) so updates are distinct without
+    // future timestamps.
+    long baseTimestampMillis =
+        ((System.currentTimeMillis() - Duration.standardMinutes(1).getMillis()) / 1000) * 1000;
     FileTime baseTimestamp = FileTime.fromMillis(baseTimestampMillis);
     Files.setLastModifiedTime(sourcePath.resolve("first"), baseTimestamp);
     Files.setLastModifiedTime(sourcePath.resolve("second"), baseTimestamp);
     Files.setLastModifiedTime(sourcePath.resolve("third"), baseTimestamp);
 
-    // Create a "watch" directory that the pipeline will copy files into.
-    final Path watchPath = tmpFolder.getRoot().toPath().resolve("watch");
-    watchPath.toFile().mkdir();
+    // Give each continuous watcher its own directory driven by its own downstream CopyFilesFn so
+    // no watcher can race ahead and overwrite a file before another watcher observes it.
+    final Path matchWatchPath = initWatchDir("watch_match", sourcePath);
+    final Path matchAllWatchPath = initWatchDir("watch_match_all", sourcePath);
+    final Path matchUpdatedWatchPath = initWatchDir("watch_match_updated", sourcePath);
+    final Path matchAllUpdatedWatchPath = initWatchDir("watch_match_all_updated", sourcePath);
+
     PCollection<MatchResult.Metadata> matchMetadata =
         p.apply(
             "match filename through match",
             FileIO.match()
-                .filepattern(watchPath.resolve("*").toString())
+                .filepattern(matchWatchPath.resolve("*").toString())
                 .continuously(
                     Duration.millis(100),
                     Watch.Growth.eitherOf(
                         new AfterNumberOfNewOutputs(numFiles),
                         Watch.Growth.afterTimeSinceNewOutput(Duration.standardSeconds(10)))));
     PCollection<MatchResult.Metadata> matchAllMetadata =
-        p.apply("create for matchAll new files", Create.of(watchPath.resolve("*").toString()))
+        p.apply(
+                "create for matchAll new files",
+                Create.of(matchAllWatchPath.resolve("*").toString()))
             .apply(
                 "match filename through matchAll",
                 FileIO.matchAll()
@@ -368,7 +402,7 @@ public class FileIOTest implements Serializable {
         p.apply(
             "match updated",
             FileIO.match()
-                .filepattern(watchPath.resolve("first").toString())
+                .filepattern(matchUpdatedWatchPath.resolve("first").toString())
                 .continuously(
                     Duration.millis(100),
                     Watch.Growth.eitherOf(
@@ -376,7 +410,9 @@ public class FileIOTest implements Serializable {
                         Watch.Growth.afterTimeSinceNewOutput(Duration.standardSeconds(10))),
                     true));
     PCollection<MatchResult.Metadata> matchAllUpdatedMetadata =
-        p.apply("create for matchAll updated files", Create.of(watchPath.resolve("*").toString()))
+        p.apply(
+                "create for matchAll updated files",
+                Create.of(matchAllUpdatedWatchPath.resolve("*").toString()))
             .apply(
                 "matchAll updated",
                 FileIO.matchAll()
@@ -387,40 +423,44 @@ public class FileIOTest implements Serializable {
                             Watch.Growth.afterTimeSinceNewOutput(Duration.standardSeconds(10))),
                         true));
 
-    // write one file at the beginning. This will trigger the first output for matchAll
-    Files.copy(
-        sourcePath.resolve("first"),
-        watchPath.resolve("first"),
-        new StandardCopyOption[] {StandardCopyOption.COPY_ATTRIBUTES});
-
-    // using matchMetadata outputs to trigger file copy on-the-fly
     matchMetadata =
-        matchMetadata
-            .apply(
-                MapElements.into(
-                        TypeDescriptors.kvs(
-                            TypeDescriptors.strings(),
-                            TypeDescriptor.of(MatchResult.Metadata.class)))
-                    .via((metadata) -> KV.of("dumb key", metadata)))
-            .apply(ParDo.of(new CopyFilesFn(sourcePath, watchPath, baseTimestampMillis)));
+        triggerCopies(
+            matchMetadata, "match new", sourcePath, matchWatchPath, baseTimestampMillis, 1);
+    matchAllMetadata =
+        triggerCopies(
+            matchAllMetadata,
+            "matchAll new",
+            sourcePath,
+            matchAllWatchPath,
+            baseTimestampMillis,
+            1);
+    matchUpdatedMetadata =
+        triggerCopies(
+            matchUpdatedMetadata,
+            "match updated",
+            sourcePath,
+            matchUpdatedWatchPath,
+            baseTimestampMillis,
+            1);
+    // Wait until both first (+2s) and second (base) have been observed (count == 2) before applying
+    // the second round of overwrites.
+    matchAllUpdatedMetadata =
+        triggerCopies(
+            matchAllUpdatedMetadata,
+            "matchAll updated",
+            sourcePath,
+            matchAllUpdatedWatchPath,
+            baseTimestampMillis,
+            2);
 
     assertEquals(PCollection.IsBounded.UNBOUNDED, matchMetadata.isBounded());
     assertEquals(PCollection.IsBounded.UNBOUNDED, matchAllMetadata.isBounded());
     assertEquals(PCollection.IsBounded.UNBOUNDED, matchUpdatedMetadata.isBounded());
     assertEquals(PCollection.IsBounded.UNBOUNDED, matchAllUpdatedMetadata.isBounded());
 
-    // We fetch lastModifiedTime from the files in the "source" directory to avoid a race condition
-    // with the writer thread.
-    List<MatchResult.Metadata> expectedMatchNew =
-        Arrays.asList(
-            metadata(
-                watchPath.resolve("first"), 42, lastModifiedMillis(sourcePath.resolve("first"))),
-            metadata(
-                watchPath.resolve("second"), 37, lastModifiedMillis(sourcePath.resolve("second"))),
-            metadata(
-                watchPath.resolve("third"), 99, lastModifiedMillis(sourcePath.resolve("third"))));
-    PAssert.that(matchMetadata).containsInAnyOrder(expectedMatchNew);
-    PAssert.that(matchAllMetadata).containsInAnyOrder(expectedMatchNew);
+    PAssert.that(matchMetadata).containsInAnyOrder(expectedMatchNew(matchWatchPath, sourcePath));
+    PAssert.that(matchAllMetadata)
+        .containsInAnyOrder(expectedMatchNew(matchAllWatchPath, sourcePath));
 
     List<String> expectedMatchUpdated = Arrays.asList("first", "first", "first");
     PCollection<String> matchUpdatedCount =
@@ -442,6 +482,46 @@ public class FileIOTest implements Serializable {
     PAssert.that(matchAllUpdatedCount).containsInAnyOrder(expectedMatchAllUpdated);
 
     p.run();
+  }
+
+  private Path initWatchDir(String name, Path sourcePath) throws IOException {
+    Path watchPath = tmpFolder.newFolder(name).toPath();
+    Files.copy(
+        sourcePath.resolve("first"),
+        watchPath.resolve("first"),
+        StandardCopyOption.COPY_ATTRIBUTES);
+    return watchPath;
+  }
+
+  private static PCollection<MatchResult.Metadata> triggerCopies(
+      PCollection<MatchResult.Metadata> matches,
+      String name,
+      Path sourcePath,
+      Path watchPath,
+      long baseTimestampMillis,
+      int secondUpdateTriggerCount) {
+    return matches
+        .apply(
+            name + " key",
+            MapElements.into(
+                    TypeDescriptors.kvs(
+                        TypeDescriptors.strings(), TypeDescriptor.of(MatchResult.Metadata.class)))
+                .via((metadata) -> KV.of("dumb key", metadata)))
+        .setCoder(KvCoder.of(StringUtf8Coder.of(), matches.getCoder()))
+        .apply(
+            name + " copy",
+            ParDo.of(
+                new CopyFilesFn(
+                    sourcePath, watchPath, baseTimestampMillis, secondUpdateTriggerCount)))
+        .setCoder(matches.getCoder());
+  }
+
+  private static List<MatchResult.Metadata> expectedMatchNew(Path watchPath, Path sourcePath)
+      throws IOException {
+    return Arrays.asList(
+        metadata(watchPath.resolve("first"), 42, lastModifiedMillis(sourcePath.resolve("first"))),
+        metadata(watchPath.resolve("second"), 37, lastModifiedMillis(sourcePath.resolve("second"))),
+        metadata(watchPath.resolve("third"), 99, lastModifiedMillis(sourcePath.resolve("third"))));
   }
 
   private static Path writeFileWithMtime(Path path, long mtimeMillis) throws IOException {
